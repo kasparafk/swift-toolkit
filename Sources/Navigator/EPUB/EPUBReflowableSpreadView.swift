@@ -150,20 +150,177 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             await evaluateScript("readium.link = \(linkJSON);")
         }
 
-        // TODO: Better solution for delaying scrolling to pending location
-        // This delay is used to wait for the web view pagination to settle and give the CSS and webview time to layout
-        // correctly before attempting to scroll to the target progression, otherwise we might end up at the wrong spot.
-        // 0.2 seconds seems like a good value for it to work on an iPhone 5s.
-        try? await Task.sleep(seconds: 0.2)
+        // Instead of fixed delays (0.2 seconds before moving to the pending location, 0.3 more
+        // after it when it isn't the resource's start), waits until the layout is ready, never
+        // longer than those delays. Moving before the columns are laid out lands at the wrong
+        // spot, so the first wait covers web fonts and the pagination script's own setup.
+        let before = await waitForLayout(.beforeMove, timeout: 0.2)
+        guard !Task.isCancelled else { return }
 
         let location = pendingLocation
         await go(to: location.location, animated: location.animated)
+        guard !Task.isCancelled else { return }
 
-        // The rendering is sometimes very slow. So in case we don't show the first page of the resource, we add
-        // a generous delay before showing the spread again.
-        let delayed = !location.location.isStart
-        try? await Task.sleep(seconds: delayed ? 0.3 : 0)
+        // Once the page has moved, waits for the move to be drawn and for the layout and the page
+        // to stay put, over a longer quiet spell when the layout was still changing before the
+        // move (never longer than the old 0.3 seconds). If the move didn't take, or the layout
+        // changed since (a web font that arrived late), moves to the location again before the
+        // page is shown.
+        let after = await waitForLayout(.afterMove, timeout: 0.3, quietFrames: before?.timedOut == false ? 2 : 6)
+        guard !Task.isCancelled else { return }
+        log(.debug, "After the move: \(after.map { "moved \($0.moved), timed out \($0.timedOut), \($0.size)" } ?? "no reply")")
+        if let after, !after.moved, location.location.isPastResourceStart {
+            // The move didn't take, which happens when the pagination wasn't ready yet: the page
+            // is still at the resource's start. Waits for the layout once more and moves again.
+            log(.debug, "Moving to the pending location again: the first move left the page at the start")
+            _ = await waitForLayout(.beforeMove, timeout: 0.3)
+            guard !Task.isCancelled else { return }
+            await go(to: location.location, animated: false)
+            _ = await waitForLayout(.afterMove, timeout: 0.1)
+            guard !Task.isCancelled else { return }
+        } else if let before, let after, after.moved, after.size != before.size {
+            await go(to: location.location, animated: false)
+            _ = await waitForLayout(.afterMove, timeout: 0.1)
+            guard !Task.isCancelled else { return }
+        }
+
+        // Reports the restored location now, as the spread is shown, instead of 0.3 seconds
+        // later through the scroll debounce.
+        if previousProgression != nil {
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(notifyPagesDidChange), object: nil)
+            notifyPagesDidChange()
+        }
     }
+
+    private enum LayoutWait: String {
+        /// Before moving to the pending location.
+        case beforeMove
+        /// After moving to it. Ends at once when the page is still at the resource's start.
+        case afterMove
+    }
+
+    private struct Layout {
+        /// The scrolling element's content size and the viewport size.
+        var size: String
+        /// Whether the page is off the resource's start.
+        var moved: Bool
+        /// Whether the layout was still changing when the wait gave up.
+        var timedOut: Bool
+    }
+
+    /// Waits until the web fonts have loaded, the pagination script has seen the viewport, and
+    /// the document's size (and after the move, the scroll position) has stayed the same for
+    /// `quietFrames` samples, and returns the layout then.
+    /// Never waits longer than `timeout`, also when animation frames are throttled, the web
+    /// content process doesn't answer or the task is cancelled (the spread was closed). Returns
+    /// nil when the page didn't answer.
+    private func waitForLayout(_ wait: LayoutWait, timeout: TimeInterval, quietFrames: Int = 2) async -> Layout? {
+        guard !Task.isCancelled else { return nil }
+        let once = OnceContinuation()
+        let reply: Any? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.set(continuation)
+                webView.callAsyncJavaScript(
+                    Self.layoutWaitScript,
+                    arguments: ["wait": wait.rawValue, "timeout": timeout * 1000, "quiet": quietFrames],
+                    in: nil,
+                    in: .page
+                ) { result in
+                    once.resume(try? result.get())
+                }
+                // In case the page never answers (its process is suspended or gone).
+                Task { @MainActor in
+                    try? await Task.sleep(seconds: timeout + 0.05)
+                    once.resume(nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in once.resume(nil) }
+        }
+        guard
+            let body = reply as? [String: Any],
+            let size = body["size"] as? String
+        else {
+            log(.debug, "No layout reply from the page (\(wait.rawValue))")
+            return nil
+        }
+        let timedOut = body["timedOut"] as? Bool ?? true
+        if timedOut {
+            log(.debug, "Layout still changing after \(timeout) s (\(wait.rawValue))")
+        }
+        return Layout(size: size, moved: body["moved"] as? Bool ?? true, timedOut: timedOut)
+    }
+
+    /// A continuation resumed by whichever comes first; later calls are ignored.
+    @MainActor
+    private final class OnceContinuation {
+        private var continuation: CheckedContinuation<Any?, Never>?
+        private var resumed = false
+
+        func set(_ continuation: CheckedContinuation<Any?, Never>) {
+            if resumed {
+                continuation.resume(returning: nil)
+            } else {
+                self.continuation = continuation
+            }
+        }
+
+        func resume(_ value: Any?) {
+            guard !resumed else { return }
+            resumed = true
+            continuation?.resume(returning: value)
+            continuation = nil
+        }
+    }
+
+    /// See `waitForLayout`. `quiet` is how many samples in a row must match. Samples on animation frames, with a timer as a fallback when frames
+    /// are throttled. Readium's `ResizeObserver` sets the page width used to snap to a column on
+    /// the frame after its first callback, so the wait observes the body too and needs one
+    /// frame after its own first callback (delivered after Readium's).
+    private static let layoutWaitScript = """
+    var root = document.scrollingElement || document.documentElement;
+    function size() {
+      return root.scrollWidth + "x" + root.scrollHeight + "/" + window.innerWidth + "x" + window.innerHeight;
+    }
+    function moved() { return window.scrollX !== 0 || window.scrollY !== 0; }
+    if (wait === "afterMove" && !moved()) {
+      return { timedOut: false, size: size(), moved: false };
+    }
+    return await new Promise(function (resolve) {
+      var done = false, observed = false, last = null, stable = 0, pending = 0;
+      var observer = new ResizeObserver(function () {
+        requestAnimationFrame(function () { observed = true; });
+      });
+      observer.observe(document.body || root);
+      function finish(timedOut) {
+        if (done) { return; }
+        done = true;
+        observer.disconnect();
+        resolve({ timedOut: timedOut, size: size(), moved: moved() });
+      }
+      setTimeout(function () { finish(true); }, timeout);
+      function sample() {
+        if (done) { return; }
+        // After the move, the page must also stay where it was moved to.
+        var now = size() + (wait === "afterMove" ? "@" + window.scrollX + "," + window.scrollY : "");
+        var fontsLoaded = !document.fonts || document.fonts.status === "loaded";
+        if (now === last && fontsLoaded && (observed || wait === "afterMove")) {
+          stable += 1;
+        } else {
+          stable = 0;
+          last = now;
+        }
+        if (stable >= quiet) { finish(false); } else { next(); }
+      }
+      function next() {
+        var token = ++pending;
+        function step() { if (token === pending) { sample(); } }
+        requestAnimationFrame(step);
+        setTimeout(step, 50);
+      }
+      next();
+    });
+    """
 
     override func go(to direction: EPUBSpreadView.Direction, options: NavigatorGoOptions) async -> Bool {
         guard !viewModel.scroll else {
@@ -435,5 +592,14 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
     override func scrollViewDidScroll(_ scrollView: UIScrollView) {
         super.scrollViewDidScroll(scrollView)
         setNeedsNotifyPagesDidChange()
+    }
+}
+
+private extension PageLocation {
+    /// Whether this location is past the start of its resource, so moving to it must leave the
+    /// page off the start. Only a locator with a progression above 0 says so for sure.
+    var isPastResourceStart: Bool {
+        guard case let .locator(locator) = self else { return false }
+        return (locator.locations.progression ?? 0) > 0
     }
 }

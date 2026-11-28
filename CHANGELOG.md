@@ -2,7 +2,13 @@
 
 All notable changes to this project will be documented in this file. Take a look at [the migration guide](docs/Migration%20Guide.md) to upgrade between two major versions.
 
-<!-- ## [Unreleased] -->
+## [Unreleased]
+
+### Changed
+
+#### Navigator
+
+* Reflowable EPUB resources are shown as soon as their layout is ready instead of after fixed delays (0.2 seconds before moving to the restored location, and 0.3 more when it isn't the resource's start). The navigator now waits for web fonts, the pagination setup and a document size that stays the same over two frames, never longer than the old delays. If the move leaves the page at the resource's start, or the layout changes after the move (a late web font), it moves to the location again before showing the page. The restored location is reported when the page is shown, not 0.3 seconds later.
 
 ## [3.11.1] - 2026-10-16
 
